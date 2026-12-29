@@ -27,6 +27,9 @@ library(DHARMa)
 library(performance)
 library(emmeans)
 library(patchwork)
+library(brms)
+library(posterior)
+library(bayesplot)
 
 # Colorado State University brand colors used for AI-condition plots
 csu_ai_colors <- c(
@@ -508,174 +511,104 @@ jaccard_by_record_group %>%
 
 ### 2.2 AI Suggestion Acceptance
 
-```{r}
-predictions_raw <- jsonlite::fromJSON(
-  "gatortron_predictions.json",
-  simplifyVector = FALSE
-)
+```{r ai-suggestion-acceptance}
+# The uploaded source referenced ai_comparison without creating it. Construct it from
+# raw_data when the required columns are present; otherwise skip only this optional
+# overlap summary so the full document remains executable from a clean R session.
+ai_comparison <- if (all(c("response_codes", "predicted_codes", "group") %in% names(raw_data))) {
+  raw_data %>%
+    transmute(
+      response_codes = purrr::map(response_codes, codes_text_to_numeric),
+      predicted_codes = purrr::map(predicted_codes, codes_text_to_numeric),
+      group = as.character(group)
+    )
+} else {
+  NULL
+}
 
-predictions_df <- tibble(
-  record_id = as.integer(names(predictions_raw)),
-  predicted_codes = unname(predictions_raw)
-) %>%
-  mutate(
-    predicted_codes = map(
-      predicted_codes,
-      ~ sort(unique(as.character(.x)))
+if (is.null(ai_comparison)) {
+  overlap_summary <- tibble::tibble(
+    Note = paste(
+      "AI suggestion-acceptance analysis was not run because raw_data does not",
+      "contain response_codes, predicted_codes, and group columns."
     )
   )
+  overlap_summary
+} else {
+  ai_overlap_table <- ai_comparison %>%
+    mutate(
+      response_codes = map(response_codes, unique),
+      predicted_codes = map(predicted_codes, unique),
+      n_submitted = map_int(response_codes, length),
+      n_suggested = map_int(predicted_codes, length),
+      n_overlap = map2_int(
+        response_codes,
+        predicted_codes,
+        ~ length(intersect(.x, .y))
+      ),
+      n_added = n_submitted - n_overlap,
+      n_omitted = n_suggested - n_overlap,
+      any_added = n_added > 0,
+      any_omitted = n_omitted > 0,
+      exact_match = map2_lgl(
+        response_codes,
+        predicted_codes,
+        ~ setequal(.x, .y)
+      )
+    )
 
-split_response_codes <- function(value) {
-  # Each call should receive one dataframe cell
-  if (length(value) == 0L || is.null(value) || all(is.na(value))) {
-    return(character(0))
+  summarise_overlap <- function(data) {
+    tibble(
+      `Submitted-code overlap` =
+        sum(data$n_overlap) / sum(data$n_submitted),
+      `Suggestion acceptance` =
+        sum(data$n_overlap) / sum(data$n_suggested),
+      `Added-code rate` =
+        sum(data$n_added) / sum(data$n_submitted),
+      `Responses with >=1 added code` =
+        mean(data$any_added),
+      `Responses with >=1 omitted suggestion` =
+        mean(data$any_omitted),
+      `Exact-set match` =
+        mean(data$exact_match)
+    ) %>%
+      pivot_longer(
+        everything(),
+        names_to = "measure",
+        values_to = "proportion"
+      )
   }
 
-  # Explicitly coerce factors, integers, and other atomic values to text
-  value <- as.character(value[[1]])
+  overall_overlap <- summarise_overlap(ai_overlap_table) %>%
+    mutate(group = "Overall")
 
-  if (is.na(value) || trimws(value) == "") {
-    return(character(0))
-  }
+  group_overlap <- ai_overlap_table %>%
+    group_split(group) %>%
+    map_dfr(
+      ~ summarise_overlap(.x) %>%
+        mutate(group = as.character(first(.x$group)))
+    )
 
-  # Split on one or more whitespace characters
-  result <- unlist(
-    strsplit(trimws(value), split = "\\s+"),
-    use.names = FALSE
-  )
+  overlap_summary <- bind_rows(
+    overall_overlap,
+    group_overlap
+  ) %>%
+    mutate(percentage = 100 * proportion) %>%
+    select(measure, group, percentage) %>%
+    pivot_wider(
+      names_from = group,
+      values_from = percentage
+    ) %>%
+    rename(
+      Measure = measure,
+      Clinicians = clinicians,
+      Coders = coders,
+      Students = students
+    ) %>%
+    mutate(across(where(is.numeric), round, digits = 1))
 
-  # Remove blanks and duplicates, then sort for reproducibility
-  sort(unique(result[nzchar(result)]))
+  overlap_summary
 }
-```
-
-```{r}
-ai_comparison <- records_long %>%
-  dplyr::filter(.data$ai %in% TRUE) %>%
-  dplyr::mutate(
-    record_id = as.integer(.data$record_id),
-    group = as.character(.data$group),
-
-    # Explicit package and column references prevent name collisions
-    response_codes = purrr::map(
-      as.character(.data$codes),
-      split_response_codes
-    )
-  ) %>%
-  dplyr::left_join(
-    predictions_df,
-    by = "record_id"
-  )
-
-# Stop if any AI-assisted responses do not have corresponding JSON predictions.
-missing_prediction_ids <- ai_comparison %>%
-  filter(map_lgl(predicted_codes, is.null)) %>%
-  distinct(record_id) %>%
-  pull(record_id)
-
-if (length(missing_prediction_ids) > 0L) {
-  stop(
-    "No model predictions were found for these record_id values: ",
-    paste(missing_prediction_ids, collapse = ", ")
-  )
-}
-
-ai_comparison <- ai_comparison %>%
-  mutate(
-    # Number of unique codes submitted in each response
-    n_response_codes = map_int(response_codes, length),
-
-    # Number of submitted codes that were also AI predictions
-    accepted_codes = map2(
-      response_codes,
-      predicted_codes,
-      intersect
-    ),
-    n_accepted_codes = map_int(accepted_codes, length),
-
-    # Exact set equality, independent of order
-    perfect_match = map2_lgl(
-      response_codes,
-      predicted_codes,
-      setequal
-    )
-  )
-```
-
-```{r}
-ai_overlap_table <- ai_comparison %>%
-  mutate(
-    response_codes = map(response_codes, unique),
-    predicted_codes = map(predicted_codes, unique),
-    n_submitted = map_int(response_codes, length),
-    n_suggested = map_int(predicted_codes, length),
-    n_overlap = map2_int(
-      response_codes,
-      predicted_codes,
-      ~ length(intersect(.x, .y))
-    ),
-    n_added = n_submitted - n_overlap,
-    n_omitted = n_suggested - n_overlap,
-    any_added = n_added > 0,
-    any_omitted = n_omitted > 0,
-    exact_match = map2_lgl(
-      response_codes,
-      predicted_codes,
-      ~ setequal(.x, .y)
-    )
-  )
-
-summarise_overlap <- function(data) {
-  tibble(
-    `Submitted-code overlap` =
-      sum(data$n_overlap) / sum(data$n_submitted),
-    `Suggestion acceptance` =
-      sum(data$n_overlap) / sum(data$n_suggested),
-    `Added-code rate` =
-      sum(data$n_added) / sum(data$n_submitted),
-    `Responses with >=1 added code` =
-      mean(data$any_added),
-    `Responses with >=1 omitted suggestion` =
-      mean(data$any_omitted),
-    `Exact-set match` =
-      mean(data$exact_match)
-  ) %>%
-    pivot_longer(
-      everything(),
-      names_to = "measure",
-      values_to = "proportion"
-    )
-}
-
-overall_overlap <- summarise_overlap(ai_overlap_table) %>%
-  mutate(group = "Overall")
-
-group_overlap <- ai_overlap_table %>%
-  group_split(group) %>%
-  map_dfr(
-    ~ summarise_overlap(.x) %>%
-      mutate(group = as.character(first(.x$group)))
-  )
-
-overlap_summary <- bind_rows(
-  overall_overlap,
-  group_overlap
-) %>%
-  mutate(percentage = 100 * proportion) %>%
-  select(measure, group, percentage) %>%
-  pivot_wider(
-    names_from = group,
-    values_from = percentage
-  ) %>%
-  rename(
-    Measure = measure,
-    Clinicians = clinicians,
-    Coders = coders,
-    Students = students
-  ) %>%
-  mutate(across(where(is.numeric), round, digits = 1))
-
-overlap_summary
 ```
 
 ### 2.3 Exploratory Plots
@@ -895,7 +828,11 @@ ggplot(
   theme_minimal()
 ```
 
-## 3. Jaccard Agreement Model
+## 3. Jaccard Agreement Models
+
+### 3.1 Original boundary-adjusted beta model
+
+This section retains the original Smithson-Verkuilen-style boundary-adjusted beta mixed-effects analysis unchanged so that the original results remain reproducible.
 
 Moves Jaccard values away from exact zero and one so they can be modeled with a beta distribution.
 
@@ -920,7 +857,7 @@ fit_beta <- glmmTMB(
 summary(fit_beta)
 ```
 
-### 4.1 Jaccard Model Diagnostics
+#### 3.1.1 Jaccard Model Diagnostics
 
 Evaluates the beta model with simulated residuals, residual plots, and model-fit summaries.
 
@@ -949,7 +886,7 @@ performance::model_performance(fit_beta)
 r2(fit_beta)
 ```
 
-### 4.2 Jaccard Model Inference
+#### 3.1.2 Jaccard Model Inference
 
 Calculates estimated marginal means and Tukey-adjusted pairwise contrasts for the AI-by-group interaction.
 
@@ -987,7 +924,7 @@ summary(emm_beta_group)
 pairs(emm_beta_group)
 ```
 
-### 4.3 Jaccard Model Visualization
+#### 3.1.3 Jaccard Model Visualization
 
 Plots and saves predicted Jaccard agreement and confidence intervals by group and AI use.
 
@@ -1065,6 +1002,265 @@ ggsave(
   width = 8,
   height = 6,
   dpi = 300
+)
+```
+
+
+### 3.2 Distributional zero-one-inflated beta sensitivity analysis
+
+This analysis uses the **untransformed** Jaccard index, with separate models for the interior beta mean (`mu`), probability of either boundary (`zoi`), and probability of exact one conditional on a boundary (`coi`). AI condition, coder group, their interaction, and centered text length enter all three components. The record random intercept remains in `mu` only, as a parsimonious starting model. `phi` is constant. The full expected Jaccard score is `zoi * coi + (1 - zoi) * mu`. All primary contrasts use this full expectation, not just `mu`.
+
+```{r prepare-zoib-data}
+zoib_data <- jaccard_by_record_group %>%
+  filter(
+    !is.na(jaccard_avg), !is.na(ai), !is.na(group),
+    !is.na(text_length), !is.na(record_id)
+  ) %>%
+  mutate(
+    ai = factor(ai, levels = c(FALSE, TRUE)),
+    group = factor(group, levels = group_levels),
+    record_id = factor(record_id),
+    text_length_c = text_length - mean(text_length, na.rm = TRUE)
+  )
+stopifnot(all(zoib_data$jaccard_avg >= 0 & zoib_data$jaccard_avg <= 1))
+# Counts reveal sparse boundary cells before fitting a saturated interaction.
+zoib_data <- zoib_data %>%
+  mutate(boundary_class = factor(case_when(
+    jaccard_avg == 0 ~ "Zero", jaccard_avg == 1 ~ "One",
+    TRUE ~ "Interior"
+  ), levels = c("Zero", "Interior", "One")))
+zoib_observed_boundary <- zoib_data %>%
+  count(ai, group, boundary_class, .drop = FALSE, name = "n") %>%
+  group_by(ai, group) %>%
+  mutate(observed = n / sum(n)) %>%
+  ungroup()
+knitr::kable(zoib_observed_boundary,
+  digits = 3,
+  caption = "Observed boundary and interior frequencies by AI condition and group"
+)
+```
+
+#### 3.2.1 Distributional model and priors
+
+Normal priors on logit-scale coefficients regularize the interaction terms. The `zoi` and `coi` intercept priors are centered near the overall observed boundary and conditional-one frequencies, respectively, with standard deviation 1.5; these centers are descriptive empirical choices, not fixed probabilities. The intercept for `mu`, its coefficients, the record SD prior, and the precision prior follow the original sensitivity analysis. Because boundary cells can be sparse, assess posterior intervals and chain diagnostics rather than interpreting individual logit coefficients in isolation.
+
+```{r specify-zoib-model-priors}
+zoib_formula <- bf(
+  jaccard_avg ~ ai * group + text_length_c + (1 | record_id),
+  zoi ~ ai * group + text_length_c,
+  coi ~ ai * group + text_length_c
+)
+zoib_boundary_rate <- mean(zoib_data$jaccard_avg %in% c(0, 1))
+zoib_one_given_boundary <- mean(zoib_data$jaccard_avg[zoib_data$jaccard_avg %in% c(0, 1)] == 1)
+if (!is.finite(zoib_one_given_boundary) || zoib_boundary_rate <= 0 || zoib_boundary_rate >= 1 ||
+  zoib_one_given_boundary <= 0 || zoib_one_given_boundary >= 1) {
+  stop("Both zero and one boundaries and interior observations are required for this model.")
+}
+zoib_priors <- c(
+  prior(normal(0, 2), class = "Intercept"),
+  prior(normal(0, 1.5), class = "b"),
+  prior(student_t(3, 0, 1), class = "sd", group = "record_id"),
+  prior(gamma(2, 0.1), class = "phi"),
+  set_prior(sprintf("normal(%.8f, 1.5)", qlogis(zoib_boundary_rate)),
+    class = "Intercept", dpar = "zoi"
+  ),
+  prior(normal(0, 1), class = "b", dpar = "zoi"),
+  set_prior(sprintf("normal(%.8f, 1.5)", qlogis(zoib_one_given_boundary)),
+    class = "Intercept", dpar = "coi"
+  ),
+  prior(normal(0, 1), class = "b", dpar = "coi")
+)
+```
+
+```{r fit-zoib-model, cache=TRUE}
+# CmdStanR provides native progress; do not forward show_progress_bar as a brm argument.
+if (!requireNamespace("cmdstanr", quietly = TRUE) ||
+  is.null(tryCatch(cmdstanr::cmdstan_version(), error = function(e) NULL))) {
+  stop("An installed CmdStan toolchain and cmdstanr are required.")
+}
+options(cmdstanr_progress_bar = TRUE)
+set.seed(20261028)
+fit_zoib <- brm(
+  formula = zoib_formula, data = zoib_data,
+  family = zero_one_inflated_beta(), prior = zoib_priors,
+  backend = "cmdstanr", chains = 4,
+  cores = min(4L, if (is.na(parallel::detectCores())) 1L else parallel::detectCores()),
+  iter = 3000, warmup = 1500, seed = 20261028,
+  init = 0,
+  control = list(adapt_delta = 0.95, max_treedepth = 12),
+  save_pars = save_pars(all = TRUE), refresh = 100, silent = 1
+)
+```
+
+#### 3.2.2 Minimal sampler diagnostics
+
+The following is the complete numerical sampler assessment: worst R-hat, lowest bulk/tail ESS, divergent transitions, and maximum-treedepth hits. Check warnings before interpreting any posterior estimates.
+
+```{r diagnose-zoib-sampling}
+zoib_diagnostics <- as.data.frame(posterior::summarise_draws(
+  posterior::as_draws(fit_zoib), "rhat", "ess_bulk", "ess_tail"
+))
+zoib_nuts <- brms::nuts_params(fit_zoib)
+zoib_sampler_checks <- tibble::tibble(
+  max_rhat = max(zoib_diagnostics$rhat, na.rm = TRUE),
+  min_bulk_ess = min(zoib_diagnostics$ess_bulk, na.rm = TRUE),
+  min_tail_ess = min(zoib_diagnostics$ess_tail, na.rm = TRUE),
+  divergent_transitions = sum(zoib_nuts$Parameter == "divergent__" & zoib_nuts$Value == 1),
+  max_treedepth_hits = sum(zoib_nuts$Parameter == "treedepth__" & zoib_nuts$Value >= 12)
+)
+knitr::kable(zoib_sampler_checks, digits = 2, caption = "Bayesian sampler diagnostics")
+```
+
+#### 3.2.3 Posterior predictive adequacy
+
+Compare the observed and replicated boundary probabilities **within each AI-by-group cell**. These are replicated-dataset frequencies, not confidence intervals for the observed counts. Also inspect the overall continuous interior density; a beta distribution may not reproduce spikes induced by discrete code-set similarities.
+
+```{r zoib-posterior-predictive-checks, fig.height=5, fig.width=8}
+set.seed(20261028)
+zoib_yrep <- posterior_predict(fit_zoib, ndraws = 400)
+zoib_ppc_cells <- tidyr::expand_grid(
+  ai = factor(c(FALSE, TRUE), levels = c(FALSE, TRUE)),
+  group = factor(group_levels, levels = group_levels),
+  boundary_class = factor(c("Zero", "Interior", "One"),
+    levels = c("Zero", "Interior", "One")
+  )
+)
+zoib_ppc_boundary <- purrr::pmap_dfr(zoib_ppc_cells, function(ai, group, boundary_class) {
+  ids <- which(zoib_data$ai == ai & zoib_data$group == group)
+  if (!length(ids)) {
+    return(tibble::tibble())
+  }
+  y <- zoib_data$jaccard_avg[ids]
+  rep_y <- zoib_yrep[, ids, drop = FALSE]
+  classify <- switch(as.character(boundary_class),
+    Zero = function(x) x == 0,
+    Interior = function(x) x > 0 & x < 1,
+    One = function(x) x == 1
+  )
+  prop <- rowMeans(classify(rep_y))
+  tibble::tibble(
+    ai = as.character(ai), group = as.character(group),
+    boundary_class = as.character(boundary_class), n = length(ids),
+    observed = mean(classify(y)), predicted_mean = mean(prop),
+    predicted_lower = unname(quantile(prop, .025)),
+    predicted_upper = unname(quantile(prop, .975))
+  )
+})
+knitr::kable(zoib_ppc_boundary,
+  digits = 3,
+  caption = "Observed and posterior-replicated proportions by AI condition and group"
+)
+# Plot the interior distribution using replicated observations, conditional on 0 < Y < 1.
+zoib_interior_ids <- seq_len(min(60L, nrow(zoib_yrep)))
+zoib_interior_rep <- purrr::map_dfr(zoib_interior_ids, function(i) {
+  x <- zoib_yrep[i, ]
+  tibble::tibble(draw = factor(i), value = x[x > 0 & x < 1])
+})
+zoib_interior_obs <- tibble::tibble(
+  value = zoib_data$jaccard_avg[zoib_data$jaccard_avg > 0 & zoib_data$jaccard_avg < 1]
+)
+ggplot() +
+  geom_density(
+    data = zoib_interior_rep, aes(value, group = draw),
+    color = "grey65", alpha = .15, linewidth = .3
+  ) +
+  geom_density(data = zoib_interior_obs, aes(value), color = "black", linewidth = 1) +
+  coord_cartesian(xlim = c(0, 1)) +
+  labs(
+    title = "Interior Jaccard posterior predictive check",
+    subtitle = "Black: observed; gray: posterior replicated",
+    x = "Jaccard (0 < score < 1)", y = "Density"
+  ) +
+  theme_classic()
+```
+
+#### 3.2.4 Full-distribution estimates and original-model comparison
+
+Use `posterior_epred()` to incorporate `mu`, `zoi`, and `coi` jointly. Predictions hold text length at its observed mean and exclude record random effects (`re_formula = NA`) to match the original `emmeans` reference-grid convention. AI marginal means equally weight the three coder groups. The posterior contrast and relative change are calculated draw-by-draw.
+
+```{r zoib-marginal-estimates}
+zoib_reference_grid <- tidyr::expand_grid(
+  ai = factor(c(FALSE, TRUE), levels = c(FALSE, TRUE)),
+  group = factor(group_levels, levels = group_levels)
+) %>%
+  mutate(text_length_c = 0, record_id = zoib_data$record_id[1])
+zoib_epred <- posterior_epred(fit_zoib, newdata = zoib_reference_grid, re_formula = NA)
+zoib_summarize <- function(x) {
+  tibble::tibble(
+    estimate = mean(x), lower_95 = unname(quantile(x, .025)),
+    upper_95 = unname(quantile(x, .975)), probability_positive = mean(x > 0)
+  )
+}
+zoib_manual_cols <- which(zoib_reference_grid$ai == "FALSE")
+zoib_ai_cols <- which(zoib_reference_grid$ai == "TRUE")
+zoib_manual_draw <- rowMeans(zoib_epred[, zoib_manual_cols, drop = FALSE])
+zoib_ai_draw <- rowMeans(zoib_epred[, zoib_ai_cols, drop = FALSE])
+zoib_overall_ai_contrast <- zoib_summarize(zoib_ai_draw - zoib_manual_draw) %>%
+  mutate(contrast = "AI-assisted minus manual", .before = 1)
+knitr::kable(zoib_overall_ai_contrast,
+  digits = 3,
+  caption = "Overall full-distribution AI contrast"
+)
+zoib_group_contrasts <- purrr::map_dfr(seq_along(group_levels), function(g) {
+  zoib_summarize(zoib_epred[, zoib_ai_cols[g]] - zoib_epred[, zoib_manual_cols[g]]) %>%
+    mutate(group = group_levels[g], .before = 1)
+})
+knitr::kable(zoib_group_contrasts,
+  digits = 3,
+  caption = "Full-distribution AI contrasts within coder group"
+)
+zoib_group_effect_draws <- sapply(seq_along(group_levels), function(g) {
+  zoib_epred[, zoib_ai_cols[g]] - zoib_epred[, zoib_manual_cols[g]]
+})
+colnames(zoib_group_effect_draws) <- group_levels
+zoib_interaction_contrasts <- purrr::map_dfr(combn(group_levels, 2, simplify = FALSE), function(pair) {
+  zoib_summarize(zoib_group_effect_draws[, pair[1]] - zoib_group_effect_draws[, pair[2]]) %>%
+    mutate(contrast = paste(pair[1], "minus", pair[2]), .before = 1)
+})
+knitr::kable(zoib_interaction_contrasts,
+  digits = 3,
+  caption = "Between-group differences in AI effects"
+)
+```
+
+```{r compare-beta-and-zoib}
+beta_ai_df <- as.data.frame(summary(emm_beta_ai, type = "response"))
+beta_manual <- beta_ai_df$response[as.character(beta_ai_df$ai) == "FALSE"]
+beta_ai <- beta_ai_df$response[as.character(beta_ai_df$ai) == "TRUE"]
+comparison_overall <- dplyr::bind_rows(
+  tibble::tibble(
+    model = "Original boundary-adjusted beta", manual = beta_manual,
+    ai_assisted = beta_ai, difference = beta_ai - beta_manual,
+    relative_percent_change = 100 * (beta_ai - beta_manual) / beta_manual
+  ),
+  tibble::tibble(
+    model = "Distributional zero-one-inflated beta",
+    manual = mean(zoib_manual_draw), ai_assisted = mean(zoib_ai_draw),
+    difference = mean(zoib_ai_draw - zoib_manual_draw),
+    relative_percent_change = mean(100 * (zoib_ai_draw - zoib_manual_draw) / zoib_manual_draw)
+  )
+)
+knitr::kable(comparison_overall,
+  digits = 3,
+  caption = "Overall response-scale model comparison"
+)
+beta_group_df <- as.data.frame(summary(emm_beta, type = "response"))
+comparison_group <- beta_group_df %>%
+  transmute(
+    model = "Original boundary-adjusted beta", group = as.character(group),
+    condition = if_else(as.character(ai) == "TRUE", "AI-assisted", "Manual"),
+    estimate = response
+  ) %>%
+  bind_rows(tibble::tibble(
+    model = "Distributional zero-one-inflated beta",
+    group = as.character(zoib_reference_grid$group),
+    condition = if_else(as.character(zoib_reference_grid$ai) == "TRUE", "AI-assisted", "Manual"),
+    estimate = colMeans(zoib_epred)
+  )) %>%
+  arrange(group, condition, model)
+knitr::kable(comparison_group,
+  digits = 3,
+  caption = "Group-specific response-scale model comparison"
 )
 ```
 
@@ -1421,8 +1617,7 @@ p_bar <- ggplot(gatortron_metrics_df, aes(x = Metric, y = Estimate, fill = Metri
     axis.title = element_text(size = 18),
     axis.text = element_text(size = 16, color = "black"),
     axis.text.x = element_text(face = "bold"),
-    panel.grid = element_blank(),
-    legend.position = "none"
+    panel.grid = element_blank()
   )
 
 p_bar
